@@ -42,6 +42,62 @@ const go = (hash) => {
 
 /* ---------------- Accueil ---------------- */
 
+/** Chantiers préparés et mis en ligne avec l'app (donnees/catalogue.json) : chargement en un appui */
+async function showOnlineProjects(projects) {
+  const box = app.querySelector('section.online');
+  let list;
+  try {
+    const r = await fetch('donnees/catalogue.json', { cache: 'no-store' });
+    if (!r.ok) return;
+    list = await r.json();
+  } catch {
+    return; // hors connexion : rien à proposer
+  }
+  if (!box.isConnected || !list.length) return;
+  box.hidden = false;
+  box.innerHTML = `<h2>Chantiers disponibles en ligne</h2>
+    <div class="cards">${list.map((c) => {
+      const mine = projects.find((p) => p.source === c.id);
+      return `<div class="card">
+        <div class="card-title">${esc(c.name)}</div>
+        ${c.detail ? `<div class="muted">${esc(c.detail)}</div>` : ''}
+        <div class="muted small">${c.plans} plans · ${Math.round(c.size / 1e6)} Mo · mis en ligne le ${esc(c.date.split('-').reverse().join('/'))}</div>
+        <div class="row">${mine
+          ? `<a class="btn" href="#/p/${mine.id}">Ouvrir</a><span class="muted small">déjà dans l'app</span>`
+          : `<button class="btn primary" data-act="load-online" data-id="${esc(c.id)}" data-file="${esc(c.file)}">Charger dans l'app</button>`}</div>
+      </div>`;
+    }).join('')}</div>`;
+}
+
+async function loadOnlineProject(file, id) {
+  const l = loading('Téléchargement du chantier…');
+  try {
+    const r = await fetch(file, { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    const total = +r.headers.get('content-length') || 0;
+    const reader = r.body.getReader();
+    const parts = [];
+    let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      got += value.length;
+      l.set(`Téléchargement du chantier… ${total ? Math.round((got / total) * 100) + ' %' : Math.round(got / 1e6) + ' Mo'}`);
+    }
+    l.set("Enregistrement dans l'app…");
+    const pid = await importBackup(new Blob(parts, { type: 'application/json' }), { source: id });
+    navigator.storage?.persist?.().catch(() => {});
+    l.close();
+    toast('Chantier chargé');
+    go(`#/p/${pid}`);
+  } catch (err) {
+    l.close();
+    console.error(err);
+    toast('Téléchargement impossible (connexion ?)');
+  }
+}
+
 async function viewHome() {
   const projects = (await db.all('projects')).sort((a, b) => b.updatedAt - a.updatedAt);
   const points = await db.all('points');
@@ -89,7 +145,9 @@ async function viewHome() {
             <p>Créez un chantier, ajoutez vos plans PDF, puis placez vos points de contrôle directement sur le plan.</p>
             <button class="btn primary" data-act="new">${ICON.plus} Créer un chantier</button>
           </div>`}
+      <section class="online" hidden></section>
     </main>`;
+  showOnlineProjects(projects);
 
   app.onclick = async (e) => {
     const act = e.target.closest('[data-act]')?.dataset.act;
@@ -121,6 +179,9 @@ async function viewHome() {
         console.error(err);
         toast('Fichier de sauvegarde invalide');
       }
+    } else if (act === 'load-online') {
+      const b = e.target.closest('[data-act]');
+      await loadOnlineProject(b.dataset.file, b.dataset.id);
     } else if (act === 'hide-tip') {
       localStorageSet('hideInstallTip', '1');
       route();

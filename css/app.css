@@ -285,3 +285,9 @@ button, input, textarea { font: inherit; color: inherit; }
   .status { font-size: 12px; }
   .toolbar .btn { flex: 1; }
 }
+
+/* Chantiers disponibles en ligne (accueil) */
+.online { margin-top: 28px; }
+.online h2 { font-size: 1.05rem; margin: 0 0 10px; }
+.online .card { display: flex; flex-direction: column; gap: 6px; }
+.online .row { align-items: center; gap: 10px; margin-top: 4px; }

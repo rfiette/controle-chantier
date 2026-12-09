@@ -56,8 +56,11 @@ function dataURLToBlob(u) {
   return new Blob([arr], { type: mime });
 }
 
-/** Importe une sauvegarde comme nouveau chantier (nouveaux identifiants). Renvoie l'id du chantier. */
-export async function importBackup(file) {
+/**
+ * Importe une sauvegarde comme nouveau chantier (nouveaux identifiants). Renvoie l'id du chantier.
+ * extra : champs ajoutés au chantier (ex. { source } pour un chantier chargé depuis le site).
+ */
+export async function importBackup(file, extra = {}) {
   const data = JSON.parse(await file.text());
   if (data.format !== 'controle-chantier' || !data.project) throw new Error('Format inconnu');
   const ids = new Map();
@@ -71,6 +74,7 @@ export async function importBackup(file) {
     id: nid(data.project.id),
     name: existing ? `${data.project.name} (copie importée)` : data.project.name,
     updatedAt: Date.now(),
+    ...extra,
   };
   for (const pl of data.plans || []) {
     if (!pl.file) continue;
