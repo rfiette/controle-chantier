@@ -216,7 +216,7 @@ export async function buildReport(project, { onProgress = () => {} } = {}) {
     idx++;
     onProgress(`Plan ${idx} : ${pl.name}…`);
     const f = await db.get('files', pl.fileId);
-    const src = await loadSource(f.blob, pl.kind);
+    const src = await loadSource(f.blob, pl.kind, { crops: pl.crops });
     const pages = [...new Set(pts.map((p) => p.page))].sort((a, b) => a - b);
     for (const pg of pages) {
       const { canvas } = await src.render(pg, 3200);

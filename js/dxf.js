@@ -383,8 +383,8 @@ function localPoints(o) {
   return null;
 }
 
-const ELEMENT_EXCLUDE = /quadrillage|[ée]tiquette|^etq|^niveau|cartouche|cotation|^texte|annotation|^coupe|fl[eè]che|symbole|^nord|cercle pmr|^env_|^det-|^\*|^a\$|zw\$|indice|pignon/i;
-const ELEMENT_LAYER_EXCLUDE = /quadrillage|texte|annotation|cotation|niveaux|coupes|^axes|cartouche|defpoints/i;
+const ELEMENT_EXCLUDE = /quadrillage|[ée]tiquette|^etq|^niveau|cartouche|cotation|^texte|annotation|^coupe|fl[eè]che|symbole|^nord|cercle pmr|^env_|^det-|^\*|^a\$|zw\$|indice|pignon|marque grille|^dot$/i;
+const ELEMENT_LAYER_EXCLUDE = /quadrillage|texte|annotation|cotation|niveaux|coupes|^axes|cartouche|defpoints|rep[eè]res|empreintes/i;
 
 /** Nom lisible d'un bloc Revit : « Famille - Type 140-123456-DCE - Vue » → « Type 140 » */
 export function cleanBlockName(raw) {
@@ -412,7 +412,7 @@ const viewSuffix = (raw) => {
  * Renvoie { units, views:[{name, items, dims, els, bbox}], build(indices) → plan interactif }
  */
 export function prepareDxf(st) {
-  const u = UNIT_MM[st.insunits] ?? 1;
+  let u = UNIT_MM[st.insunits] ?? 1;
   const layerOff = (l) => st.layers.get(l)?.off || /^defpoints$/i.test(l);
   const items = [];
 
@@ -497,7 +497,7 @@ export function prepareDxf(st) {
         }
       }
       it.kind = 'dim';
-      it.dim = { h: o.h, l: o.l, v: len != null ? len * u : null, raw: o.meas, t: shown || '', tx: o.p11[0], ty: o.p11[1], forced: !!o.text && !o.text.includes('<>') && o.text !== '<>' };
+      it.dim = { h: o.h, l: o.l, v: len, raw: o.meas, t: shown || '', tx: o.p11[0], ty: o.p11[1], forced: !!o.text && !o.text.includes('<>') && o.text !== '<>' };
     } else if (o.k === 'ins') {
       it.kind = 'ins';
       it.name = o.name;
@@ -516,6 +516,8 @@ export function prepareDxf(st) {
   const ys = items.map((it) => (it.bb[1] + it.bb[3]) / 2).sort((a, b) => a - b);
   const rx0 = qs(xs, 0.005), rx1 = qs(xs, 0.995), ry0 = qs(ys, 0.005), ry1 = qs(ys, 0.995);
   const span = Math.max(rx1 - rx0, ry1 - ry0) || 1;
+  // Unité déclarée en mm (ou absente) mais dessin manifestement en mètres (emprise < 1,5 « mm ») : fréquent sur les exports ArchiCAD
+  if (u === 1 && span < 1500) u = 1000;
   const X0 = rx0 - span * 0.1, X1 = rx1 + span * 0.1, Y0 = ry0 - span * 0.1, Y1 = ry1 + span * 0.1;
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
@@ -591,15 +593,15 @@ export function prepareDxf(st) {
       if (s) votes.set(s, (votes.get(s) || 0) + 1);
     }
     const best = [...votes.entries()].sort((a, b) => b[1] - a[1])[0];
-    v.name = best && best[1] >= 2 ? best[0] : `Vue ${i + 1}`;
+    v.name = best && best[1] >= 2 ? best[0] : titleFromTexts(v.items) || `Vue ${i + 1}`;
     v.dims = v.items.filter((it) => it.dim).length;
     v.els = v.items.filter((it) => it.el).length;
     v.wm = Math.round(((v.bb[2] - v.bb[0]) * u) / 1000);
     v.hm = Math.round(((v.bb[3] - v.bb[1]) * u) / 1000);
   });
-  // Noms en double : on numérote
+  // Noms en double : on numérote (la vue la plus riche en cotes et éléments garde le nom simple)
   const seen = new Map();
-  for (const v of views) {
+  for (const v of [...views].sort((a, b) => b.dims + b.els - (a.dims + a.els))) {
     const n = (seen.get(v.name) || 0) + 1;
     seen.set(v.name, n);
     if (n > 1) v.name = `${v.name} (${n})`;
@@ -612,6 +614,35 @@ export function prepareDxf(st) {
       return { format: 'plan-vectoriel', version: 1, pages: indices.map((i) => buildPage(views[i], u)) };
     },
   };
+}
+
+/** Titre d'une vue d'après ses textes : « PH RDC », « R+2 », « Fondations », « Coupes 1-1 à 5-5 »… */
+function titleFromTexts(items) {
+  const LEVEL = /^(?:PH\s+|PLANCHER\s+(?:HAUT\s+)?)?(?:R[+-]\d+|RDC|SOUS[- ]SOL|FOND(?:ATIONS?)?|TOITURE|TERRASSE)$/i;
+  const levels = [];
+  const coupes = [];
+  for (const it of items) {
+    for (const t of it.texts) {
+      const s = t.s.replace(/\s+/g, ' ').trim();
+      if (s.length > 24) continue;
+      if (LEVEL.test(s)) levels.push({ s, h: t.h });
+      else if (/^COUPE\s+\S+$/i.test(s)) coupes.push(s.replace(/^COUPE\s+/i, ''));
+    }
+  }
+  if (levels.length) {
+    const hmax = Math.max(...levels.map((l) => l.h));
+    const top = [...new Set(levels.filter((l) => l.h >= hmax * 0.9).map((l) => l.s.toUpperCase()))];
+    const ph = top.filter((s) => /^P/.test(s));
+    const pick = ph.length ? ph : top;
+    return pick.slice(0, 2).join(' / ').replace(/^FOND(?:ATIONS?)?$/, 'Fondations');
+  }
+  if (coupes.length) {
+    let c = [...new Set(coupes)];
+    if (c.some((x) => /^\d/.test(x))) c = c.filter((x) => /^\d/.test(x));
+    c.sort((a, b) => parseFloat(a) - parseFloat(b) || a.localeCompare(b));
+    return c.length === 1 ? `Coupe ${c[0]}` : `Coupes ${c[0]} à ${c[c.length - 1]}`;
+  }
+  return null;
 }
 
 function buildPage(view, u) {
@@ -646,7 +677,7 @@ function buildPage(view, u) {
       texts.push([tx(t.x), ty(t.y), Math.round(t.h * u * 10) / 10, Math.round(t.r * 10) / 10, t.s, t.ah + t.av, layerIndex(t.l)]);
     }
     if (it.dim && it.dim.v != null) {
-      dims.push({ h: it.dim.h, l: it.dim.l, v: Math.round(it.dim.v * 10) / 10, t: it.dim.t, f: it.dim.forced || undefined, tx: tx(it.dim.tx), ty: ty(it.dim.ty), bb: bbOut(it.bb) });
+      dims.push({ h: it.dim.h, l: it.dim.l, v: Math.round(it.dim.v * u * 10) / 10, t: it.dim.t, f: it.dim.forced || undefined, tx: tx(it.dim.tx), ty: ty(it.dim.ty), bb: bbOut(it.bb) });
     }
     if (it.el) els.push({ ...it.el, bb: bbOut(it.bb) });
   }

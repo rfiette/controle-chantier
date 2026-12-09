@@ -549,7 +549,7 @@ async function viewPlan(planId, focusPointId) {
   };
 
   try {
-    const src = await loadSource(file.blob, plan.kind);
+    const src = await loadSource(file.blob, plan.kind, { crops: plan.crops });
     await viewer.open(src);
     const focusPt = focusPointId && points.find((p) => p.id === focusPointId);
     await showPage(focusPt ? focusPt.page : 1);

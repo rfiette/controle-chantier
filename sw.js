@@ -1,6 +1,6 @@
 // Service worker : met l'app en cache pour fonctionner sans réseau sur le chantier.
 // ⚠ Augmenter VERSION à chaque mise en ligne d'une nouvelle version.
-const VERSION = 'v2';
+const VERSION = 'v3';
 const CACHE = 'controle-chantier-' + VERSION;
 const ASSETS = [
   './',

@@ -5,7 +5,26 @@ const BASE_PX = 3072; // résolution de base du plan (côté le plus long)
 const MAX_ZOOM = 10; // zoom maximum par rapport à la résolution de base
 
 /** Ouvre un fichier de plan. render(page, maxPx) → { canvas, page, scale } */
-export async function loadSource(blob, kind) {
+/**
+ * Page PDF recadrée : c = [x0, y0, x1, y1] en fractions de la page (origine en haut à gauche).
+ * Sert à ne garder que la vue en plan d'une planche (sans coupes, détails ni cartouche).
+ */
+function croppedPage(page, c) {
+  if (!c) return page;
+  const v1 = page.getViewport({ scale: 1 });
+  return {
+    getViewport({ scale = 1, offsetX = 0, offsetY = 0 } = {}) {
+      const vp = page.getViewport({ scale, offsetX: offsetX - c[0] * v1.width * scale, offsetY: offsetY - c[1] * v1.height * scale });
+      vp.width = (c[2] - c[0]) * v1.width * scale;
+      vp.height = (c[3] - c[1]) * v1.height * scale;
+      return vp;
+    },
+    render: (args) => page.render(args),
+  };
+}
+
+/** opts.crops : recadrage par page (PDF), tableau de [x0, y0, x1, y1] ou null */
+export async function loadSource(blob, kind, opts = {}) {
   if (kind === 'vector') {
     const data = JSON.parse(await blob.text());
     return {
@@ -35,7 +54,7 @@ export async function loadSource(blob, kind) {
       kind,
       pageCount: doc.numPages,
       async render(pageNum, maxPx) {
-        const page = await doc.getPage(pageNum);
+        const page = croppedPage(await doc.getPage(pageNum), opts.crops?.[pageNum - 1]);
         const vp1 = page.getViewport({ scale: 1 });
         const scale = maxPx / Math.max(vp1.width, vp1.height);
         const vp = page.getViewport({ scale });
