@@ -92,3 +92,20 @@ export async function importBackup(file, extra = {}) {
   await db.put('projects', project);
   return project.id;
 }
+
+/** Ajoute à un chantier existant les plans d'une sauvegarde qu'il n'a pas encore (comparés par nom). Renvoie leurs noms. */
+export async function addMissingPlans(file, projectId) {
+  const data = JSON.parse(await file.text());
+  if (data.format !== 'controle-chantier') throw new Error('Format inconnu');
+  const have = new Set((await db.byIndex('plans', 'projectId', projectId)).map((p) => p.name));
+  const added = [];
+  for (const pl of data.plans || []) {
+    if (!pl.file || have.has(pl.name)) continue;
+    const fileId = uid();
+    await db.put('files', { id: fileId, blob: dataURLToBlob(pl.file) });
+    const { file: _f, ...rest } = pl;
+    await db.put('plans', { ...rest, id: uid(), projectId, fileId });
+    added.push(pl.name);
+  }
+  return added;
+}

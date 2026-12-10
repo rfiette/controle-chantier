@@ -5,7 +5,9 @@ import {
 } from './util.js';
 import { ICON, toast, modal, confirmDialog, formDialog, loading, shareOrDownload, pickFiles } from './ui.js';
 import { PlanViewer, VectorViewer, loadSource, makeThumbnail } from './viewer.js';
-import { buildCsv, exportBackup, importBackup } from './export.js';
+import { buildCsv, exportBackup, importBackup, addMissingPlans } from './export.js';
+
+const INK_COLORS = ['#d64545', '#1d5fb4', '#17212f']; // rouge, bleu, noir
 
 window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
 
@@ -63,30 +65,58 @@ async function showOnlineProjects(projects) {
         ${c.detail ? `<div class="muted">${esc(c.detail)}</div>` : ''}
         <div class="muted small">${c.plans} plans · ${Math.round(c.size / 1e6)} Mo · mis en ligne le ${esc(c.date.split('-').reverse().join('/'))}</div>
         <div class="row">${mine
-          ? `<a class="btn" href="#/p/${mine.id}">Ouvrir</a><span class="muted small">déjà dans l'app</span>`
-          : `<button class="btn primary" data-act="load-online" data-id="${esc(c.id)}" data-file="${esc(c.file)}">Charger dans l'app</button>`}</div>
+          ? `<a class="btn" href="#/p/${mine.id}">Ouvrir</a>${(mine.sourceRev || 1) < (c.rev || 1)
+            ? `<button class="btn primary" data-act="update-online" data-pid="${esc(mine.id)}" data-file="${esc(c.file)}" data-rev="${c.rev}">Ajouter les nouveaux plans</button>`
+            : `<span class="muted small">déjà dans l'app</span>`}`
+          : `<button class="btn primary" data-act="load-online" data-id="${esc(c.id)}" data-file="${esc(c.file)}" data-rev="${c.rev || 1}">Charger dans l'app</button>`}</div>
       </div>`;
     }).join('')}</div>`;
 }
 
-async function loadOnlineProject(file, id) {
+async function download(file, l) {
+  const r = await fetch(file, { cache: 'no-store' });
+  if (!r.ok) throw new Error(r.status);
+  const total = +r.headers.get('content-length') || 0;
+  const reader = r.body.getReader();
+  const parts = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    got += value.length;
+    l.set(`Téléchargement du chantier… ${total ? Math.round((got / total) * 100) + ' %' : Math.round(got / 1e6) + ' Mo'}`);
+  }
+  return new Blob(parts, { type: 'application/json' });
+}
+
+// Chantier déjà chargé : ajoute seulement les plans publiés depuis (points, photos et annotations conservés)
+async function updateOnlineProject(file, pid, rev) {
   const l = loading('Téléchargement du chantier…');
   try {
-    const r = await fetch(file, { cache: 'no-store' });
-    if (!r.ok) throw new Error(r.status);
-    const total = +r.headers.get('content-length') || 0;
-    const reader = r.body.getReader();
-    const parts = [];
-    let got = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      parts.push(value);
-      got += value.length;
-      l.set(`Téléchargement du chantier… ${total ? Math.round((got / total) * 100) + ' %' : Math.round(got / 1e6) + ' Mo'}`);
-    }
+    const blob = await download(file, l);
     l.set("Enregistrement dans l'app…");
-    const pid = await importBackup(new Blob(parts, { type: 'application/json' }), { source: id });
+    const names = await addMissingPlans(blob, pid);
+    const p = await db.get('projects', pid);
+    p.sourceRev = rev;
+    p.updatedAt = Date.now();
+    await db.put('projects', p);
+    l.close();
+    toast(names.length ? `${names.length} plan${names.length > 1 ? 's' : ''} ajouté${names.length > 1 ? 's' : ''} : ${names.join(', ')}` : 'Chantier déjà à jour', 4500);
+    go(`#/p/${pid}`);
+  } catch (err) {
+    l.close();
+    console.error(err);
+    toast('Téléchargement impossible (connexion ?)');
+  }
+}
+
+async function loadOnlineProject(file, id, rev) {
+  const l = loading('Téléchargement du chantier…');
+  try {
+    const blob = await download(file, l);
+    l.set("Enregistrement dans l'app…");
+    const pid = await importBackup(blob, { source: id, sourceRev: rev });
     navigator.storage?.persist?.().catch(() => {});
     l.close();
     toast('Chantier chargé');
@@ -181,7 +211,10 @@ async function viewHome() {
       }
     } else if (act === 'load-online') {
       const b = e.target.closest('[data-act]');
-      await loadOnlineProject(b.dataset.file, b.dataset.id);
+      await loadOnlineProject(b.dataset.file, b.dataset.id, +b.dataset.rev || 1);
+    } else if (act === 'update-online') {
+      const b = e.target.closest('[data-act]');
+      await updateOnlineProject(b.dataset.file, b.dataset.pid, +b.dataset.rev || 1);
     } else if (act === 'hide-tip') {
       localStorageSet('hideInstallTip', '1');
       route();
@@ -520,6 +553,7 @@ async function viewPlan(planId, focusPointId) {
         <button class="icon-btn" data-act="next" aria-label="Page suivante">›</button>
       </div>
       ${plan.kind === 'vector' ? `<button class="icon-btn" data-act="layers" aria-label="Calques">${ICON.layers}</button>` : ''}
+      <button class="btn ink-btn" data-act="ink">${ICON.edit}<span>Annoter</span></button>
       <button class="btn primary add-btn" data-act="add">${ICON.plus}<span>Point</span></button>
     </header>
     <div class="plan-body">
@@ -530,6 +564,17 @@ async function viewPlan(planId, focusPointId) {
         <button class="icon-btn" data-act="fit" aria-label="Voir tout le plan">${ICON.fit}</button>
       </div>
       <div class="hint" hidden><span class="hint-text"></span><button class="btn small" data-act="cancel-mode">Annuler</button></div>
+      <div class="ink-bar" hidden>
+        <button class="tool" data-tool="pen" aria-label="Stylo">${ICON.edit}</button>
+        ${INK_COLORS.map((c) => `<button class="swatch" data-color="${c}" style="--c:${c}" aria-label="Couleur"></button>`).join('')}
+        <span class="sep"></span>
+        <button class="tool stamp ok" data-tool="ok" aria-label="Coche conforme">✓<b data-count="ok"></b></button>
+        <button class="tool stamp nok" data-tool="nok" aria-label="Croix non conforme">✗<b data-count="nok"></b></button>
+        <button class="tool" data-tool="erase" aria-label="Gomme">${ICON.eraser}</button>
+        <span class="sep"></span>
+        <button class="tool" data-act="ink-undo" aria-label="Annuler la dernière annotation">${ICON.undo}</button>
+        <button class="btn primary small" data-act="ink-done">OK</button>
+      </div>
       <aside class="sheet" hidden></aside>
     </div>
   </div>`;
@@ -538,10 +583,16 @@ async function viewPlan(planId, focusPointId) {
   const sheet = app.querySelector('.sheet');
   const hint = app.querySelector('.hint');
   const addBtn = app.querySelector('[data-act="add"]');
+  const inkBtn = app.querySelector('[data-act="ink"]');
+  const inkBar = app.querySelector('.ink-bar');
 
   let page = 1;
   let lastType = 'cote'; // type du dernier point créé
-  let mode = 'view'; // view | add | move
+  let mode = 'view'; // view | add | move | ink
+  let inkTool = localStorageGet('inkTool') || 'pen';
+  let inkColor = localStorageGet('inkColor') || INK_COLORS[0];
+  let inkUndo = []; // états précédents des annotations de la page
+  let inkTimer = 0;
   let current = null; // point ouvert
   let currentPhotos = [];
   let saveTimer = 0;
@@ -553,6 +604,7 @@ async function viewPlan(planId, focusPointId) {
   const Viewer = isVector ? VectorViewer : PlanViewer;
   const viewer = new Viewer(host, {
     onTap: (x, y, inside) => onPlanTap(x, y, inside),
+    onInkChange: (before) => inkChanged(before),
     onPinTap: (id) => {
       if (mode !== 'view') return;
       const p = points.find((q) => q.id === id);
@@ -585,15 +637,66 @@ async function viewPlan(planId, focusPointId) {
   const setMode = (m) => {
     mode = m;
     viewer.noDoubleTap = m !== 'view';
-    host.classList.toggle('placing', m !== 'view');
+    host.classList.toggle('placing', m === 'add' || m === 'move');
     addBtn.classList.toggle('active', m === 'add');
-    hint.hidden = m === 'view';
+    inkBtn.classList.toggle('active', m === 'ink');
+    inkBar.hidden = m !== 'ink';
+    viewer.setInkTool(m === 'ink' ? inkTool : null, inkColor);
+    if (m === 'ink') updateInkBar();
+    hint.hidden = m === 'view' || m === 'ink';
     hint.querySelector('.hint-text').textContent =
       m === 'add' ? 'Touchez le plan à l\'endroit du point de contrôle' : m === 'move' ? 'Touchez le nouvel emplacement du point' : '';
   };
 
+  /* ---- Annotations (stylet, coches) : enregistrées avec le plan, par page ---- */
+  const updateInkBar = () => {
+    inkBar.querySelectorAll('[data-tool]').forEach((b) => b.classList.toggle('on', b.dataset.tool === inkTool));
+    inkBar.querySelectorAll('[data-color]').forEach((b) => b.classList.toggle('on', inkTool === 'pen' && b.dataset.color === inkColor));
+    for (const t of ['ok', 'nok']) {
+      const n = viewer.ink.filter((it) => it.t === t).length;
+      inkBar.querySelector(`[data-count="${t}"]`).textContent = n ? n : '';
+    }
+    inkBar.querySelector('[data-act="ink-undo"]').disabled = !inkUndo.length;
+  };
+
+  const saveInk = async () => {
+    clearTimeout(inkTimer);
+    inkTimer = 0;
+    await db.put('plans', plan);
+    await db.touchProject(project.id);
+  };
+
+  // Appelé après chaque modification ; before = état précédent (pour « Annuler »), null si aucun
+  function inkChanged(before) {
+    if (before) {
+      inkUndo.push(before);
+      if (inkUndo.length > 100) inkUndo.shift();
+    }
+    plan.ink = { ...(plan.ink || {}) };
+    if (viewer.ink.length) plan.ink[page] = viewer.ink;
+    else delete plan.ink[page];
+    updateInkBar();
+    clearTimeout(inkTimer);
+    inkTimer = setTimeout(saveInk, 400);
+  }
+
+  // Coche / croix : toucher une marque existante la retire (même outil) ou la change (autre outil)
+  function placeStamp(x, y) {
+    const before = viewer.ink.slice();
+    const i = viewer.findInk(x, y, 6, (it) => it.t === 'ok' || it.t === 'nok');
+    if (i >= 0) {
+      const it = viewer.ink[i];
+      viewer.setInk(it.t === inkTool ? viewer.ink.filter((_, k) => k !== i) : viewer.ink.map((o, k) => (k === i ? { ...o, t: inkTool } : o)));
+    } else {
+      viewer.setInk([...viewer.ink, { t: inkTool, x: Math.round(x * 1e5) / 1e5, y: Math.round(y * 1e5) / 1e5, r: viewer.stampSize() }]);
+    }
+    inkChanged(before);
+  }
+
   const showPage = async (n) => {
     await closePoint();
+    if (inkTimer) await saveInk();
+    inkUndo = [];
     page = n;
     const pname = plan.pageNames?.[n - 1];
     app.querySelector('.pager-label').textContent = pname ? `${pname} (${n}/${plan.pageCount})` : `${n} / ${plan.pageCount}`;
@@ -606,6 +709,8 @@ async function viewPlan(planId, focusPointId) {
         viewer.setHiddenLayers(new Set(JSON.parse(localStorageGet(layersKey) || '[]')));
       } catch { /* ignore */ }
     }
+    viewer.setInk(plan.ink?.[n] || []);
+    if (mode === 'ink') updateInkBar();
     refreshPins();
   };
 
@@ -622,6 +727,10 @@ async function viewPlan(planId, focusPointId) {
   }
 
   async function onPlanTap(x, y, inside) {
+    if (mode === 'ink') {
+      if (inside && (inkTool === 'ok' || inkTool === 'nok')) placeStamp(x, y);
+      return;
+    }
     if (mode === 'add') {
       if (!inside) return toast('Touchez à l\'intérieur du plan');
       setMode('view');
@@ -935,9 +1044,34 @@ async function viewPlan(planId, focusPointId) {
     }
     const photo = e.target.closest('[data-photo]');
     if (photo) return showPhoto(photo.dataset.photo);
+    const tool = e.target.closest('[data-tool]')?.dataset.tool;
+    const color = e.target.closest('[data-color]')?.dataset.color;
+    if (tool || color) {
+      inkTool = tool || 'pen';
+      if (color) inkColor = color;
+      localStorageSet('inkTool', inkTool);
+      localStorageSet('inkColor', inkColor);
+      viewer.setInkTool(inkTool, inkColor);
+      updateInkBar();
+      return;
+    }
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (!act) return;
-    if (act === 'add') {
+    if (act === 'ink') {
+      if (mode === 'ink') return setMode('view');
+      await closePoint();
+      setMode('ink');
+      if (!localStorageGet('inkHelp')) {
+        localStorageSet('inkHelp', '1');
+        toast('Stylet ou doigt : dessiner · deux doigts : déplacer et zoomer', 4500);
+      }
+    } else if (act === 'ink-done') {
+      setMode('view');
+    } else if (act === 'ink-undo') {
+      if (!inkUndo.length) return;
+      viewer.setInk(inkUndo.pop());
+      inkChanged(null);
+    } else if (act === 'add') {
       if (mode === 'add') return setMode('view');
       await closePoint();
       setMode('add');
@@ -978,6 +1112,7 @@ async function viewPlan(planId, focusPointId) {
 
   cleanup = async () => {
     await closePoint();
+    if (inkTimer) await saveInk();
     photoUrls.forEach(URL.revokeObjectURL);
     viewer.destroy();
   };

@@ -1,7 +1,7 @@
 // Rapport PDF de contrôle (jsPDF) : synthèse, plans repérés, détail des points avec extrait de plan et photos.
 import * as db from './db.js';
 import { STATUS, pointStatus, ecartOf, fmtMm, fmtEcart, fmtNum, fmtDate, loadImage, typeLabel } from './util.js';
-import { loadSource } from './viewer.js';
+import { loadSource, drawInkItems } from './viewer.js';
 
 const M = 14; // marge (mm)
 const ORDER = ['non_conforme', 'a_reprendre', 'a_verifier', 'a_controler', 'observation', 'conforme', 'levee'];
@@ -14,6 +14,13 @@ const clean = (s) =>
     .replace(/[   ]/g, ' ')
     .replace(/[−]/g, '-')
     .replace(/[^\n\x20-\xff]/g, (c) => (WINANSI_EXTRA.includes(c) ? c : ''));
+
+const inkOf = (pl, page) => pl.ink?.[page] || [];
+const inkPages = (pl) => Object.keys(pl.ink || {}).map(Number).filter((n) => inkOf(pl, n).length);
+const stampCount = (items, t) => items.filter((it) => it.t === t).length;
+const stampText = (ok, nok) =>
+  [ok ? `${ok} coche${ok > 1 ? 's' : ''} conforme${ok > 1 ? 's' : ''}` : '', nok ? `${nok} croix non conforme${nok > 1 ? 's' : ''}` : '']
+    .filter(Boolean).join(', ');
 
 const hexToRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
 
@@ -153,6 +160,18 @@ export async function buildReport(project, { onProgress = () => {} } = {}) {
   font(9, 'normal');
   text(`${points.length} point(s) de contrôle sur ${plans.filter((pl) => points.some((p) => p.planId === pl.id)).length} plan(s)`, M, y);
   y += 6;
+  let okAll = 0;
+  let nokAll = 0;
+  for (const pl of plans) {
+    for (const n of inkPages(pl)) {
+      okAll += stampCount(inkOf(pl, n), 'ok');
+      nokAll += stampCount(inkOf(pl, n), 'nok');
+    }
+  }
+  if (okAll || nokAll) {
+    text(`Annotations sur plans : ${stampText(okAll, nokAll)}`, M, y);
+    y += 6;
+  }
   for (const k of ORDER) {
     if (!counts[k]) continue;
     const w = chip(`${STATUS[k].label} : ${counts[k]}`, x, y, STATUS[k].color, 9);
@@ -212,14 +231,16 @@ export async function buildReport(project, { onProgress = () => {} } = {}) {
   let idx = 0;
   for (const pl of plans) {
     const pts = points.filter((p) => p.planId === pl.id);
-    if (!pts.length) continue;
+    if (!pts.length && !inkPages(pl).length) continue;
     idx++;
     onProgress(`Plan ${idx} : ${pl.name}…`);
     const f = await db.get('files', pl.fileId);
     const src = await loadSource(f.blob, pl.kind, { crops: pl.crops });
-    const pages = [...new Set(pts.map((p) => p.page))].sort((a, b) => a - b);
+    const pages = [...new Set([...pts.map((p) => p.page), ...inkPages(pl)])].sort((a, b) => a - b);
     for (const pg of pages) {
       const { canvas } = await src.render(pg, 3200);
+      const ink = inkOf(pl, pg);
+      if (ink.length) drawInkItems(canvas.getContext('2d'), ink, canvas.width, canvas.height, Math.max(canvas.width, canvas.height) / 1700);
       const pgPts = pts.filter((p) => p.page === pg);
       const ov = overviewImage(canvas, pgPts);
       for (const p of pgPts) crops.set(p.id, cropImage(canvas, p));
@@ -229,7 +250,11 @@ export async function buildReport(project, { onProgress = () => {} } = {}) {
       font(12, 'bold');
       text(fit(`Plan : ${pl.name}${pl.pageCount > 1 ? ` (${pl.pageNames?.[pg - 1] || 'page ' + pg})` : ''}`, pw() - 2 * M), M, M + 2);
       font(8.5, 'normal', '#5b6878');
-      text(`${pgPts.length} point(s) – les numéros renvoient au détail ci-après`, M, M + 7);
+      const st = stampText(stampCount(ink, 'ok'), stampCount(ink, 'nok'));
+      text(
+        [pgPts.length ? `${pgPts.length} point(s) – les numéros renvoient au détail ci-après` : '', st ? `Annotations : ${st}` : ''].filter(Boolean).join(' · '),
+        M, M + 7
+      );
       const boxW = pw() - 2 * M;
       const boxH = ph() - 2 * M - 12;
       const k = Math.min(boxW / ov.w, boxH / ov.h);
@@ -243,11 +268,13 @@ export async function buildReport(project, { onProgress = () => {} } = {}) {
   }
 
   /* ---- Détail des points ---- */
-  doc.addPage('a4', 'p');
-  y = M + 4;
-  font(14, 'bold');
-  text('Détail des points de contrôle', M, y);
-  y += 9;
+  if (points.length) {
+    doc.addPage('a4', 'p');
+    y = M + 4;
+    font(14, 'bold');
+    text('Détail des points de contrôle', M, y);
+    y += 9;
+  }
   const ensure = (h) => {
     if (y + h > ph() - M - 6) {
       doc.addPage('a4', 'p');

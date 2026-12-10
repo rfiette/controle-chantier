@@ -95,16 +95,112 @@ export async function makeThumbnail(src, maxPx = 480) {
   return url;
 }
 
+/* ------------------------------------------------------------------ */
+/* Annotations à main levée et coches (coordonnées 0..1 de la page)     */
+/* ------------------------------------------------------------------ */
+
+export const STAMP_COLOR = { ok: '#1f9d55', nok: '#d64545' };
+
+function drawStamp(ctx, t, x, y, r) {
+  ctx.beginPath();
+  if (t === 'ok') {
+    ctx.moveTo(x - r * 0.8, y + r * 0.02);
+    ctx.lineTo(x - r * 0.22, y + r * 0.62);
+    ctx.lineTo(x + r * 0.85, y - r * 0.62);
+  } else {
+    const a = r * 0.62;
+    ctx.moveTo(x - a, y - a);
+    ctx.lineTo(x + a, y + a);
+    ctx.moveTo(x + a, y - a);
+    ctx.lineTo(x - a, y + a);
+  }
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.lineWidth = r * 0.58;
+  ctx.stroke();
+  ctx.strokeStyle = STAMP_COLOR[t];
+  ctx.lineWidth = r * 0.3;
+  ctx.stroke();
+}
+
+const strokeWidth = (it, M, px) => Math.max(it.w * M, 1.2 * px);
+// Taille fixe à l'écran (comme les repères) : lisible sans masquer la cote, quel que soit le zoom
+const STAMP_PX = 9;
+const stampSize = (_it, _M, px) => STAMP_PX * px;
+
+/**
+ * Dessine les annotations dans un contexte dont l'unité est le pixel de la page (largeur W, hauteur H).
+ * px = taille d'un pixel écran dans cette unité (épaisseur minimale des traits).
+ */
+export function drawInkItems(ctx, items, W, H, px = 1) {
+  if (!items || !items.length) return;
+  const M = Math.max(W, H);
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  for (const it of items) {
+    if (it.t === 'pen') {
+      const p = it.p;
+      ctx.strokeStyle = it.c;
+      ctx.lineWidth = strokeWidth(it, M, px);
+      ctx.beginPath();
+      ctx.moveTo(p[0] * W, p[1] * H);
+      if (p.length <= 2) {
+        ctx.lineTo(p[0] * W + 0.01, p[1] * H);
+      } else {
+        // Lissage : courbes passant par les milieux des segments
+        for (let i = 2; i < p.length - 2; i += 2) {
+          const mx = ((p[i] + p[i + 2]) / 2) * W;
+          const my = ((p[i + 1] + p[i + 3]) / 2) * H;
+          ctx.quadraticCurveTo(p[i] * W, p[i + 1] * H, mx, my);
+        }
+        ctx.lineTo(p[p.length - 2] * W, p[p.length - 1] * H);
+      }
+      ctx.stroke();
+    } else if (STAMP_COLOR[it.t]) {
+      drawStamp(ctx, it.t, it.x * W, it.y * H, stampSize(it, M, px));
+    }
+  }
+  ctx.restore();
+}
+
+function segDist(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const l2 = dx * dx + dy * dy;
+  const t = l2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0;
+  return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+}
+
+/** Distance (pixels de page) entre un point et une annotation, bord du trait compris */
+function inkDistance(it, x, y, W, H, px) {
+  const M = Math.max(W, H);
+  if (it.t === 'pen') {
+    const p = it.p;
+    let d = Infinity;
+    if (p.length <= 2) d = Math.hypot(x - p[0] * W, y - p[1] * H);
+    for (let i = 0; i + 3 < p.length; i += 2) d = Math.min(d, segDist(x, y, p[i] * W, p[i + 1] * H, p[i + 2] * W, p[i + 3] * H));
+    return d - strokeWidth(it, M, px) / 2;
+  }
+  return Math.hypot(x - it.x * W, y - it.y * H) - stampSize(it, M, px) * 0.8;
+}
+
 export class PlanViewer {
-  constructor(el, { onTap, onPinTap } = {}) {
+  constructor(el, { onTap, onPinTap, onInkChange } = {}) {
     this.el = el;
     this.onTap = onTap;
     this.onPinTap = onPinTap;
+    this.onInkChange = onInkChange;
     el.classList.add('viewer');
-    el.innerHTML = '<div class="v-stage"></div><canvas class="v-sharp"></canvas><div class="v-pins"></div>';
+    el.innerHTML = '<div class="v-stage"></div><canvas class="v-sharp"></canvas><canvas class="v-ink"></canvas><div class="v-pins"></div>';
     this.stage = el.querySelector('.v-stage');
     this.sharp = el.querySelector('.v-sharp');
+    this.inkCanvas = el.querySelector('.v-ink');
     this.pinLayer = el.querySelector('.v-pins');
+    this.ink = [];
+    this.inkTool = null; // null | pen | ok | nok | erase
+    this.inkColor = '#d64545';
+    this.drawing = null;
+    this.penSeen = false;
     this.s = 1; this.tx = 0; this.ty = 0; this.W = 1; this.H = 1;
     this.pins = [];
     this.pointers = new Map();
@@ -218,6 +314,7 @@ export class PlanViewer {
       this.raf = 0;
       this.stage.style.transform = `translate3d(${this.tx}px, ${this.ty}px, 0) scale(${this.s})`;
       this.positionPins();
+      this.drawInk();
       // Le calque net suit le mouvement en attendant d'être recalculé
       const st = this.sharpState;
       if (st) {
@@ -324,6 +421,33 @@ export class PlanViewer {
 
   onDown(e) {
     if (e.button !== undefined && e.button > 0) return;
+    if (this.inkTool === 'pen' || this.inkTool === 'erase') {
+      if (e.pointerType === 'pen') this.penSeen = true;
+      if (this.drawing) {
+        // Deuxième doigt pendant un tracé au doigt : on abandonne le tracé pour zoomer / déplacer
+        if (this.drawing.type === 'touch' && e.pointerType === 'touch') {
+          const d = this.drawing;
+          this.drawing = null;
+          if (d.removed.length) {
+            this.ink = d.before;
+            this.onInkChange?.(null);
+          }
+          this.pointers.set(d.id, d.pts[d.pts.length - 1]);
+          this.drawInk();
+        } else {
+          return; // paume posée pendant le tracé au stylet
+        }
+      } else if (e.pointerType === 'pen' || e.pointerType === 'mouse' || (!this.penSeen && this.pointers.size === 0)) {
+        try { this.el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        this.pointers.clear();
+        this.g = null;
+        this.tap = null;
+        this.drawing = { id: e.pointerId, type: e.pointerType, pts: [this.local(e)], before: this.ink.slice(), removed: [] };
+        if (this.inkTool === 'erase') this.eraseAt(this.drawing.pts[0]);
+        this.drawInk();
+        return;
+      }
+    }
     try { this.el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
     const p = this.local(e);
     this.pointers.set(e.pointerId, p);
@@ -336,6 +460,19 @@ export class PlanViewer {
   }
 
   onMove(e) {
+    const d = this.drawing;
+    if (d && d.id === e.pointerId) {
+      const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+      for (const ev of evs.length ? evs : [e]) {
+        const p = this.local(ev);
+        const last = d.pts[d.pts.length - 1];
+        if (Math.hypot(p.x - last.x, p.y - last.y) < 1.5) continue;
+        d.pts.push(p);
+        if (this.inkTool === 'erase') this.eraseAt(p);
+      }
+      this.drawInk();
+      return;
+    }
     if (!this.pointers.has(e.pointerId)) return;
     const p = this.local(e);
     this.pointers.set(e.pointerId, p);
@@ -362,6 +499,23 @@ export class PlanViewer {
   }
 
   onUp(e) {
+    const d = this.drawing;
+    if (d && d.id === e.pointerId) {
+      this.drawing = null;
+      if (this.inkTool === 'pen') {
+        const M = Math.max(this.W, this.H);
+        const p = [];
+        for (const q of d.pts) {
+          p.push(Math.round(((q.x - this.tx) / this.s / this.W) * 1e5) / 1e5, Math.round(((q.y - this.ty) / this.s / this.H) * 1e5) / 1e5);
+        }
+        this.ink = [...this.ink, { t: 'pen', c: this.inkColor, w: Math.round((2.4 / this.s / M) * 1e6) / 1e6, p }];
+        this.onInkChange?.(d.before);
+      } else if (d.removed.length) {
+        this.onInkChange?.(d.before);
+      }
+      this.drawInk();
+      return;
+    }
     if (!this.pointers.has(e.pointerId)) return;
     const p = this.local(e);
     this.pointers.delete(e.pointerId);
@@ -394,6 +548,93 @@ export class PlanViewer {
     this.onTap?.(qx, qy, qx >= 0 && qx <= 1 && qy >= 0 && qy <= 1);
   }
 
+  /* ---- Annotations ---- */
+
+  setInk(items) {
+    this.ink = items || [];
+    this.drawInk();
+  }
+
+  setInkTool(tool, color) {
+    this.inkTool = tool;
+    if (color) this.inkColor = color;
+    this.el.classList.toggle('inking', !!tool);
+  }
+
+  /** Annotation la plus proche d'un point (coordonnées 0..1), à moins de tolPx pixels écran ; filtre optionnel */
+  findInk(qx, qy, tolPx = 14, filter = () => true) {
+    const x = qx * this.W;
+    const y = qy * this.H;
+    const px = 1 / this.s;
+    let best = -1;
+    let bd = tolPx * px;
+    this.ink.forEach((it, i) => {
+      if (!filter(it)) return;
+      const d = inkDistance(it, x, y, this.W, this.H, px);
+      if (d <= bd) { bd = d; best = i; }
+    });
+    return best;
+  }
+
+  /** Taille d'une coche posée au zoom actuel (fraction du plus grand côté de la page) */
+  stampSize() {
+    return Math.round((13 / this.s / Math.max(this.W, this.H)) * 1e6) / 1e6;
+  }
+
+  eraseAt(p) {
+    const qx = (p.x - this.tx) / this.s / this.W;
+    const qy = (p.y - this.ty) / this.s / this.H;
+    let i;
+    while ((i = this.findInk(qx, qy, 14)) >= 0) {
+      this.drawing.removed.push(this.ink[i]);
+      this.ink = this.ink.filter((_, k) => k !== i);
+    }
+  }
+
+  drawInk() {
+    const c = this.inkCanvas;
+    if (!c) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const cw = Math.round(this.vw * dpr);
+    const ch = Math.round(this.vh * dpr);
+    if (c.width !== cw || c.height !== ch) {
+      c.width = cw;
+      c.height = ch;
+      c.style.width = this.vw + 'px';
+      c.style.height = this.vh + 'px';
+    }
+    const ctx = c.getContext('2d');
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, cw, ch);
+    const d = this.drawing;
+    if (!this.ink.length && !d) return;
+    const k = this.s * dpr;
+    ctx.setTransform(k, 0, 0, k, this.tx * dpr, this.ty * dpr);
+    drawInkItems(ctx, this.ink, this.W, this.H, 1 / this.s);
+    if (!d) return;
+    // Tracé en cours (coordonnées écran)
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (this.inkTool === 'pen') {
+      ctx.strokeStyle = this.inkColor;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      d.pts.forEach((q, i) => (i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y)));
+      if (d.pts.length === 1) ctx.lineTo(d.pts[0].x + 0.01, d.pts[0].y);
+      ctx.stroke();
+    } else {
+      const q = d.pts[d.pts.length - 1];
+      ctx.beginPath();
+      ctx.arc(q.x, q.y, 14, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,255,255,0.4)';
+      ctx.fill();
+      ctx.strokeStyle = '#17212f';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+  }
+
   zoomAt(x, y, factor) {
     const s = this.clampScale(this.s * factor);
     const k = s / this.s;
@@ -422,6 +663,7 @@ export class PlanViewer {
     const c = this.stage.querySelector('canvas');
     if (c) c.width = c.height = 0;
     this.sharp.width = this.sharp.height = 0;
+    this.inkCanvas.width = this.inkCanvas.height = 0;
     if (this.off) this.off.width = this.off.height = 0;
     this.src?.destroy();
     this.el.removeEventListener('pointerdown', this._down);
@@ -542,7 +784,7 @@ export class VectorViewer extends PlanViewer {
     super(el, opts);
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'v-vec';
-    el.insertBefore(this.canvas, this.pinLayer);
+    el.insertBefore(this.canvas, this.inkCanvas);
     this.stage.style.display = 'none';
     this.hidden = new Set();
     this.marks = [];
@@ -573,6 +815,7 @@ export class VectorViewer extends PlanViewer {
       this.raf = 0;
       this.draw();
       this.positionPins();
+      this.drawInk();
     });
   }
 

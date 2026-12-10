@@ -1,12 +1,1 @@
-[
-  {
-    "id": "milhaud-go-coffrage",
-    "name": "P25-17 Milhaud – Homaya (Luminea) – GO coffrage",
-    "address": "66 route de Montpellier, 30540 Milhaud",
-    "file": "donnees/milhaud-go-coffrage.json",
-    "plans": 10,
-    "size": 19284176,
-    "date": "2026-12-09",
-    "detail": "Coffrage PH sous-sol à R+3, bât. A&B et C, derniers indices"
-  }
-]
+[{"id":"milhaud-go-coffrage","name":"P25-17 Milhaud – Homaya (Luminea) – GO coffrage","address":"66 route de Montpellier, 30540 Milhaud","file":"donnees/milhaud-go-coffrage.json","plans":11,"size":20187364,"date":"2026-12-10","detail":"Coffrage PH sous-sol à R+3, bât. A&B et C, derniers indices + plan archi du sous-sol","rev":2}]
